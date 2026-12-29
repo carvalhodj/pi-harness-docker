@@ -1,0 +1,149 @@
+#!/bin/bash
+# pi-proj: open Pi in the current directory, inside a container of its own.
+#
+#   pi-proj                    open Pi (asks for packages the first time)
+#   pi-proj apt                list the project's apt packages
+#   pi-proj apt jq python3     add packages and rebuild the image
+#   pi-proj shell              open a shell in the container
+#   pi-proj <arguments>        passed on to Pi, e.g. pi-proj --continue
+#
+# Variables: PI_IMAGE, PI_KEYS, PI_PACKAGES, PI_DEVICE
+set -e
+
+dir="$(pwd)"
+if [ "$dir" = "$HOME" ] || [ "$dir" = "/" ]; then
+  echo "Change to a project directory before running pi-proj." >&2
+  exit 1
+fi
+
+if command -v sha256sum >/dev/null; then sha=(sha256sum); else sha=(shasum -a 256); fi
+hash8() { "${sha[@]}" | cut -c1-8; }
+
+name="$(basename "$dir" | tr -cd 'a-zA-Z0-9_-')"
+id="$name-$(printf %s "$dir" | hash8)"
+keys="${PI_KEYS:-$HOME/.config/pi/keys.env}"
+packages_dir="${PI_PACKAGES:-$HOME/pi-packages}"
+apt_file="$dir/.pi/apt.txt"
+
+# --- Project apt packages (.pi/apt.txt) ---
+
+# Package names only. This also keeps the list from injecting Dockerfile commands.
+validate_names() {
+  local p
+  for p in "$@"; do
+    if ! [[ "$p" =~ ^[a-z0-9]([a-z0-9.+-]*[a-z0-9.+])?$ ]]; then
+      echo "Invalid package name: $p" >&2
+      return 1
+    fi
+  done
+}
+
+read_packages() {
+  [ -f "$apt_file" ] || return 0
+  sed 's/#.*//' "$apt_file" | tr -s '[:space:]' '\n' | sed '/^$/d' | LC_ALL=C sort -u
+}
+
+can_save() {
+  mkdir -p "$dir/.pi" && [ -w "$dir/.pi" ] && { [ ! -e "$apt_file" ] || [ -w "$apt_file" ]; }
+}
+
+save_packages() {
+  local p
+  if ! can_save; then
+    echo "No permission to write to .pi. Run: sudo chown -R \"\$(id -u):\$(id -g)\" .pi" >&2
+    exit 1
+  fi
+  if [ ! -f "$apt_file" ]; then
+    echo "# Apt packages for this project, one per line. pi-proj rebuilds the image when the list changes." > "$apt_file"
+  elif [ -n "$(tail -c 1 "$apt_file")" ]; then
+    echo >> "$apt_file"
+  fi
+  for p in "$@"; do
+    read_packages | grep -xF -- "$p" >/dev/null || echo "$p" >> "$apt_file"
+  done
+}
+
+apt_only=
+if [ "$1" = "apt" ]; then
+  shift
+  if [ $# -eq 0 ]; then
+    read_packages
+    exit 0
+  fi
+  validate_names "$@" || exit 1
+  save_packages "$@"
+  apt_only=1
+elif [ $# -eq 0 ] && [ ! -f "$apt_file" ] && [ -t 0 ]; then
+  echo "First run in this project."
+  while true; do
+    read -r -p "Apt packages, separated by spaces (Enter for none): " answer || exit 1
+    read -r -a new_packages <<< "${answer//,/ }"
+    if validate_names "${new_packages[@]}"; then break; fi
+  done
+  if [ ${#new_packages[@]} -gt 0 ] || can_save; then
+    save_packages "${new_packages[@]}"
+  else
+    # Nothing to install: open anyway, but ask again next time.
+    echo "Warning: .pi belongs to another user, so your answer was not saved." >&2
+    echo "To fix it: sudo chown -R \"\$(id -u):\$(id -g)\" .pi" >&2
+  fi
+fi
+
+# --- Image: PI_IMAGE, or pi-<directory> if it exists, or pi-sandbox ---
+
+image="$PI_IMAGE"
+if [ -z "$image" ]; then
+  image="pi-$(printf %s "$name" | tr 'A-Z' 'a-z')"
+  docker image inspect "$image" >/dev/null 2>&1 || image="pi-sandbox"
+fi
+
+apt_packages="$(read_packages | tr '\n' ' ')"
+apt_packages="${apt_packages% }"
+if [ -n "$apt_packages" ]; then
+  validate_names $apt_packages || { echo "Fix the .pi/apt.txt file." >&2; exit 1; }
+  if ! base_id="$(docker image inspect -f '{{.Id}}' "$image")"; then
+    echo "Base image $image not found. Create it first with docker build." >&2
+    exit 1
+  fi
+  # The tag changes with the list or the base image, so it only rebuilds when needed.
+  project_image="pi-proj-apt:$(printf '%s\n' "$base_id" "$apt_packages" | hash8)"
+  if ! docker image inspect "$project_image" >/dev/null 2>&1; then
+    echo "Building the image with: $apt_packages" >&2
+    if ! docker build -t "$project_image" - <<EOF
+FROM $image
+RUN apt update && apt install -y --no-install-recommends $apt_packages && rm -rf /var/lib/apt/lists/*
+EOF
+    then
+      echo "The image was not created. Check the names in .pi/apt.txt." >&2
+      exit 1
+    fi
+  fi
+  image="$project_image"
+fi
+
+if [ -n "$apt_only" ]; then
+  echo "Done. Project packages: $apt_packages"
+  exit 0
+fi
+
+# --- Container ---
+
+opts=(--security-opt no-new-privileges)
+if [ -d "$packages_dir" ]; then
+  opts+=(-v "$packages_dir:/packages:ro")
+fi
+for device in $PI_DEVICE; do
+  opts+=(--device "$device")
+done
+if [ "$1" = "shell" ]; then
+  opts+=(--entrypoint bash)
+  shift
+fi
+
+exec docker run --rm -it --init \
+  --name "pi-$id" \
+  --env-file "$keys" \
+  -v "$dir:/workspace/$id" \
+  -v "pi-home-$id:/root/.pi/agent" \
+  -w "/workspace/$id" \
+  "${opts[@]}" "$image" "$@"
